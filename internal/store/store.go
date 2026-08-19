@@ -28,6 +28,12 @@ type Stats struct {
 	TotalDurationSec int64
 }
 
+// PendingRecording is a call whose recording still needs processing.
+type PendingRecording struct {
+	CallID       string
+	RecordingURL string
+}
+
 // Store is a Postgres-backed repository.
 type Store struct {
 	pool *pgxpool.Pool
@@ -57,6 +63,102 @@ func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 
 // Close releases all pooled connections.
 func (s *Store) Close() { s.pool.Close() }
+
+// Ingest persists an event, its call, and the account aggregate atomically.
+// The event ID is the idempotency key and is enforced by the database.
+func (s *Store) Ingest(ctx context.Context, e Event) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	result, err := tx.Exec(ctx,
+		`INSERT INTO events (event_id, call_id, account_id, payload)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (event_id) DO NOTHING`,
+		e.EventID, e.CallID, e.AccountID, e.Payload)
+	if err != nil {
+		return false, err
+	}
+	if result.RowsAffected() == 0 {
+		return false, nil
+	}
+
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO calls (call_id, account_id, status, duration_sec, recording_url, updated_at)
+		 VALUES ($1, $2, $3, $4, $5, now())
+		 ON CONFLICT (call_id) DO UPDATE SET
+		     status        = EXCLUDED.status,
+		     duration_sec  = EXCLUDED.duration_sec,
+		     recording_url = EXCLUDED.recording_url,
+		     updated_at    = now()`,
+		e.CallID, e.AccountID, e.Status, e.DurationSec, e.RecordingURL); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx,
+		`INSERT INTO account_stats (account_id, call_count, total_duration_sec)
+		 VALUES ($1, 1, $2)
+		 ON CONFLICT (account_id) DO UPDATE SET
+		     call_count         = account_stats.call_count + 1,
+		     total_duration_sec = account_stats.total_duration_sec + EXCLUDED.total_duration_sec`,
+		e.AccountID, e.DurationSec); err != nil {
+		return false, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// AllAccountStats returns durable aggregates for rebuilding the hot cache.
+func (s *Store) AllAccountStats(ctx context.Context) (map[string]Stats, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT account_id, call_count, total_duration_sec FROM account_stats`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[string]Stats)
+	for rows.Next() {
+		var accountID string
+		var stats Stats
+		if err := rows.Scan(&accountID, &stats.CallCount, &stats.TotalDurationSec); err != nil {
+			return nil, err
+		}
+		result[accountID] = stats
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// PendingRecordings returns calls with recordings that have not been handled.
+func (s *Store) PendingRecordings(ctx context.Context) ([]PendingRecording, error) {
+	rows, err := s.pool.Query(ctx,
+		`SELECT call_id, recording_url FROM calls
+		 WHERE recording_url IS NOT NULL AND recording_processed = FALSE`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []PendingRecording
+	for rows.Next() {
+		var recording PendingRecording
+		if err := rows.Scan(&recording.CallID, &recording.RecordingURL); err != nil {
+			return nil, err
+		}
+		result = append(result, recording)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
 
 // EventExists reports whether an event with this ID has already been stored.
 func (s *Store) EventExists(ctx context.Context, eventID string) (bool, error) {

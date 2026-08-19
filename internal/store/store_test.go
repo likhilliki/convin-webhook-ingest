@@ -39,6 +39,36 @@ func TestInsertEventThenExists(t *testing.T) {
 	}
 }
 
+func TestIngestIsIdempotent(t *testing.T) {
+	s := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+	evt := store.Event{
+		EventID: eventID, CallID: callID, AccountID: accountID,
+		Status: "completed", DurationSec: 10, Payload: []byte(`{"event_id":"` + eventID + `"}`),
+	}
+
+	first, err := s.Ingest(ctx, evt)
+	if err != nil {
+		t.Fatalf("first Ingest: %v", err)
+	}
+	second, err := s.Ingest(ctx, evt)
+	if err != nil {
+		t.Fatalf("second Ingest: %v", err)
+	}
+	if !first || second {
+		t.Fatalf("inserted results = %v, %v; want true, false", first, second)
+	}
+
+	got, err := s.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if got.CallCount != 1 || got.TotalDurationSec != 10 {
+		t.Fatalf("got %+v, want CallCount=1 TotalDurationSec=10", got)
+	}
+}
+
 func TestIncrementAccountStatsAccumulates(t *testing.T) {
 	s := testutil.NewStore(t)
 	_, _, accountID := testutil.IDs(t, s)

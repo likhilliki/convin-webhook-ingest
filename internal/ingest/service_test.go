@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/convin/webhook-ingest/internal/testutil"
 )
@@ -81,4 +83,79 @@ func TestDuplicateDeliveryIsIgnored(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("stored %d copies of %s, want 1", n, eventID)
 	}
+}
+
+func TestConcurrentDuplicateDeliveriesAreIdempotent(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	body := eventJSON(eventID, callID, accountID)
+
+	const deliveries = 20
+	start := make(chan struct{})
+	errors := make(chan error, deliveries)
+	var wg sync.WaitGroup
+	for i := 0; i < deliveries; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			resp, err := http.Post(srv.URL+"/webhooks/calls", "application/json", strings.NewReader(body))
+			if err != nil {
+				errors <- err
+				return
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				errors <- fmt.Errorf("got status %d, want 200", resp.StatusCode)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errors)
+	for err := range errors {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	var eventCount, callCount int
+	if err := st.Pool().QueryRow(ctx, `SELECT count(*) FROM events WHERE event_id = $1`, eventID).Scan(&eventCount); err != nil {
+		t.Fatalf("event count: %v", err)
+	}
+	if err := st.Pool().QueryRow(ctx, `SELECT count(*) FROM calls WHERE call_id = $1`, callID).Scan(&callCount); err != nil {
+		t.Fatalf("call count: %v", err)
+	}
+	if eventCount != 1 || callCount != 1 {
+		t.Fatalf("stored event/call counts = %d/%d, want 1/1", eventCount, callCount)
+	}
+	got, err := st.AccountStats(ctx, accountID)
+	if err != nil {
+		t.Fatalf("AccountStats: %v", err)
+	}
+	if got.CallCount != 1 || got.TotalDurationSec != 143 {
+		t.Fatalf("durable stats = %+v, want one call with duration 143", got)
+	}
+}
+
+func TestRecordingProcessingSurvivesRequestCompletion(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	eventID, callID, accountID := testutil.IDs(t, st)
+	if resp := post(t, srv.URL+"/webhooks/calls", eventJSON(eventID, callID, accountID)); resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d, want 200", resp.StatusCode)
+	}
+
+	ctx := context.Background()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		var processed bool
+		if err := st.Pool().QueryRow(ctx,
+			`SELECT recording_processed FROM calls WHERE call_id = $1`, callID).Scan(&processed); err != nil {
+			t.Fatalf("recording status: %v", err)
+		}
+		if processed {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("recording was not marked processed")
 }

@@ -35,8 +35,23 @@ func (c *Cache) Get(accountID string) AccountStats {
 	return *s
 }
 
+// Load replaces the cache with durable aggregates during service startup.
+func (c *Cache) Load(all map[string]AccountStats) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.m = make(map[string]*AccountStats, len(all))
+	for accountID, value := range all {
+		valueCopy := value
+		c.m[accountID] = &valueCopy
+	}
+}
+
 // Record folds one completed call into an account's running totals.
 func (c *Cache) Record(accountID string, durationSec int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	s, ok := c.m[accountID]
 	if !ok {
 		s = &AccountStats{}
