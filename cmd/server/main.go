@@ -16,23 +16,29 @@ import (
 	"github.com/convin/webhook-ingest/internal/redisclient"
 	"github.com/convin/webhook-ingest/internal/stats"
 	"github.com/convin/webhook-ingest/internal/store"
+	"github.com/redis/go-redis/v9"
 )
 
 const shutdownTimeout = 10 * time.Second
+const dependencyStartupTimeout = 60 * time.Second
+const dependencyRetryInterval = time.Second
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	cfg := config.Load()
 	ctx := context.Background()
 
-	st, err := store.New(ctx, cfg.PostgresDSN, cfg.DBMaxConns)
+	startupCtx, cancelStartup := context.WithTimeout(ctx, dependencyStartupTimeout)
+	defer cancelStartup()
+
+	st, err := connectStoreWithRetry(startupCtx, cfg.PostgresDSN, cfg.DBMaxConns)
 	if err != nil {
 		log.Error("connect postgres", "err", err)
 		os.Exit(1)
 	}
 	defer st.Close()
 
-	rdb, err := redisclient.New(ctx, cfg.RedisAddr)
+	rdb, err := connectRedisWithRetry(startupCtx, cfg.RedisAddr)
 	if err != nil {
 		log.Error("connect redis", "err", err)
 		os.Exit(1)
@@ -70,5 +76,44 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("shutdown", "err", err)
+	}
+}
+
+func connectStoreWithRetry(ctx context.Context, dsn string, maxConns int32) (*store.Store, error) {
+	var lastErr error
+	for {
+		st, err := store.New(ctx, dsn, maxConns)
+		if err == nil {
+			return st, nil
+		}
+		lastErr = err
+		if err := waitForDependency(ctx); err != nil {
+			return nil, lastErr
+		}
+	}
+}
+
+func connectRedisWithRetry(ctx context.Context, addr string) (*redis.Client, error) {
+	var lastErr error
+	for {
+		rdb, err := redisclient.New(ctx, addr)
+		if err == nil {
+			return rdb, nil
+		}
+		lastErr = err
+		if err := waitForDependency(ctx); err != nil {
+			return nil, lastErr
+		}
+	}
+}
+
+func waitForDependency(ctx context.Context) error {
+	timer := time.NewTimer(dependencyRetryInterval)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }

@@ -199,10 +199,16 @@ func (s *Store) UpsertCall(ctx context.Context, e Event) error {
 
 // MarkRecordingProcessed flags the call's recording as handled.
 func (s *Store) MarkRecordingProcessed(ctx context.Context, callID string) error {
-	_, err := s.pool.Exec(ctx,
+	result, err := s.pool.Exec(ctx,
 		`UPDATE calls SET recording_processed = TRUE, updated_at = now()
 		 WHERE call_id = $1`, callID)
-	return err
+	if err != nil {
+		return err
+	}
+	if result.RowsAffected() == 0 {
+		return errors.New("call not found")
+	}
+	return nil
 }
 
 // IncrementAccountStats folds one completed call into the durable aggregate.

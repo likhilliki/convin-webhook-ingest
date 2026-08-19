@@ -2,6 +2,7 @@ package ingest_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -158,4 +159,32 @@ func TestRecordingProcessingSurvivesRequestCompletion(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("recording was not marked processed")
+}
+
+func TestStatsReadsDurableValueOnColdCache(t *testing.T) {
+	srv, st := testutil.NewServer(t)
+	_, _, accountID := testutil.IDs(t, st)
+	ctx := context.Background()
+	if err := st.IncrementAccountStats(ctx, accountID, 42); err != nil {
+		t.Fatalf("IncrementAccountStats: %v", err)
+	}
+
+	resp, err := http.Get(srv.URL + "/accounts/" + accountID + "/stats")
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("got %d, want 200", resp.StatusCode)
+	}
+	var got struct {
+		CallCount        int64 `json:"call_count"`
+		TotalDurationSec int64 `json:"total_duration_sec"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.CallCount != 1 || got.TotalDurationSec != 42 {
+		t.Fatalf("got %+v, want one call with duration 42", got)
+	}
 }

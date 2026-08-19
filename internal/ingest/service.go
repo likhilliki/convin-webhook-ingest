@@ -76,6 +76,24 @@ func (s *Service) Stats(accountID string) stats.AccountStats {
 	return s.cache.Get(accountID)
 }
 
+// StatsFromStore reads durable totals on a cache miss and fills the cache.
+func (s *Service) StatsFromStore(ctx context.Context, accountID string) (stats.AccountStats, error) {
+	if value, ok := s.cache.Lookup(accountID); ok {
+		return value, nil
+	}
+
+	durable, err := s.store.AccountStats(ctx, accountID)
+	if err != nil {
+		return stats.AccountStats{}, err
+	}
+	value := stats.AccountStats{
+		CallCount:        durable.CallCount,
+		TotalDurationSec: durable.TotalDurationSec,
+	}
+	s.cache.SetIfAbsent(accountID, value)
+	return value, nil
+}
+
 // Ingest stores a delivery and kicks off processing. Processing runs
 // asynchronously so the provider gets a fast acknowledgement.
 func (s *Service) Ingest(ctx context.Context, evt Event) error {

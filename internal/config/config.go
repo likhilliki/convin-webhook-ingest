@@ -20,8 +20,8 @@ type Config struct {
 func Load() Config {
 	return Config{
 		HTTPAddr:    env("HTTP_ADDR", ":8080"),
-		PostgresDSN: env("DATABASE_URL", "postgres://webhook:webhook@localhost:5432/webhook?sslmode=disable"),
-		RedisAddr:   env("REDIS_ADDR", "localhost:6379"),
+		PostgresDSN: env("DATABASE_URL", "postgres://webhook:webhook@localhost:5440/webhook?sslmode=disable"),
+		RedisAddr:   env("REDIS_ADDR", "localhost:6380"),
 		DBMaxConns:  int32(envInt("DB_MAX_CONNS", 20)),
 	}
 }

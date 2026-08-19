@@ -25,14 +25,32 @@ func NewCache() *Cache {
 
 // Get returns a snapshot of an account's totals. Unknown accounts read as zero.
 func (c *Cache) Get(accountID string) AccountStats {
+	value, _ := c.Lookup(accountID)
+	return value
+}
+
+// Lookup returns an account snapshot and whether it is present in the cache.
+func (c *Cache) Lookup(accountID string) (AccountStats, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	s, ok := c.m[accountID]
 	if !ok {
-		return AccountStats{}
+		return AccountStats{}, false
 	}
-	return *s
+	return *s, true
+}
+
+// SetIfAbsent fills a cold cache without overwriting a concurrent update.
+func (c *Cache) SetIfAbsent(accountID string, value AccountStats) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if _, ok := c.m[accountID]; ok {
+		return
+	}
+	valueCopy := value
+	c.m[accountID] = &valueCopy
 }
 
 // Load replaces the cache with durable aggregates during service startup.

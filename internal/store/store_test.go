@@ -69,6 +69,52 @@ func TestIngestIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestIngestRollsBackWhenStatsUpdateFails(t *testing.T) {
+	s := testutil.NewStore(t)
+	eventID, callID, accountID := testutil.IDs(t, s)
+	ctx := context.Background()
+
+	_, err := s.Pool().Exec(ctx, `
+		CREATE OR REPLACE FUNCTION reject_test_stats_update() RETURNS trigger AS $$
+		BEGIN
+			RAISE EXCEPTION 'forced stats failure';
+		END;
+		$$ LANGUAGE plpgsql`)
+	if err != nil {
+		t.Fatalf("create trigger function: %v", err)
+	}
+	_, err = s.Pool().Exec(ctx, `
+		CREATE TRIGGER reject_test_stats_update
+		BEFORE INSERT OR UPDATE ON account_stats
+		FOR EACH ROW EXECUTE FUNCTION reject_test_stats_update()`)
+	if err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.Pool().Exec(context.Background(), `DROP TRIGGER IF EXISTS reject_test_stats_update ON account_stats`)
+		_, _ = s.Pool().Exec(context.Background(), `DROP FUNCTION IF EXISTS reject_test_stats_update()`)
+	})
+
+	inserted, err := s.Ingest(ctx, store.Event{
+		EventID: eventID, CallID: callID, AccountID: accountID,
+		Status: "completed", DurationSec: 10, Payload: []byte(`{}`),
+	})
+	if err == nil || inserted {
+		t.Fatalf("Ingest result = %v, %v; want false and an error", inserted, err)
+	}
+
+	var eventCount, callCount int
+	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM events WHERE event_id = $1`, eventID).Scan(&eventCount); err != nil {
+		t.Fatalf("event count: %v", err)
+	}
+	if err := s.Pool().QueryRow(ctx, `SELECT count(*) FROM calls WHERE call_id = $1`, callID).Scan(&callCount); err != nil {
+		t.Fatalf("call count: %v", err)
+	}
+	if eventCount != 0 || callCount != 0 {
+		t.Fatalf("stored event/call counts = %d/%d, want 0/0", eventCount, callCount)
+	}
+}
+
 func TestIncrementAccountStatsAccumulates(t *testing.T) {
 	s := testutil.NewStore(t)
 	_, _, accountID := testutil.IDs(t, s)
